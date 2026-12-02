@@ -1,0 +1,83 @@
+# Builds Channel Packer on every push and pull request, runs the test suite, and uploads the
+# ready-to-run package as a workflow artifact. Pushing a tag like v1.1.0 also publishes a GitHub
+# release with the zip attached.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install MinGW-w64 and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 python3-numpy python3-pil python3-png zip
+
+      - name: Build and test
+        run: bash build.sh test
+
+      - name: Work out the version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            base=$(grep -oP '"ProductVersion",\s*"\K[^"]+' src/gui/res/app.rc)
+            version="${base}-${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+      - name: Package
+        run: |
+          pkg="ChannelPacker-${{ steps.version.outputs.version }}"
+          mkdir -p "dist/$pkg"
+          cp build/ChannelPacker.exe build/chpack.exe README.md LICENSE install.cmd uninstall.cmd "dist/$pkg/"
+          (cd dist && zip -r "$pkg.zip" "$pkg")
+          ls -la "dist/$pkg" "dist/$pkg.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ChannelPacker-${{ steps.version.outputs.version }}
+          path: dist/ChannelPacker-${{ steps.version.outputs.version }}/
+          if-no-files-found: error
+
+      - name: Upload release zip for the release job
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-zip
+          path: dist/ChannelPacker-${{ steps.version.outputs.version }}.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-zip
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" ChannelPacker-*.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Channel Packer ${GITHUB_REF_NAME#v}" \
+            --generate-notes
